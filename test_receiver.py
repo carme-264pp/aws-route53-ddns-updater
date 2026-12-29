@@ -17,7 +17,7 @@ class ReceiverTests(unittest.TestCase):
     def setUp(self):
         template = Path(__file__).with_name("template.yaml").read_text(encoding="utf8")
         code = textwrap.dedent(template.split("ZipFile: |", 1)[1].split("\n  Api:", 1)[0])
-        env = patch.dict(os.environ, ZONE="ZTEST", RECORD="test.example.org",
+        env = patch.dict(os.environ, ZONE="ZTEST", RECORD="test.example.org", RECORD_TTL="60",
                          DDNS_USERNAME="router", PASSWORD_HASH=hashlib.sha256(b"test-only").hexdigest())
         env.start()
         self.addCleanup(env.stop)
@@ -40,6 +40,13 @@ class ReceiverTests(unittest.TestCase):
             {"Action": "UPSERT", "ResourceRecordSet": {
                 "Name": "test.example.org", "TTL": 60, "Type": "A",
                 "ResourceRecords": [{"Value": "8.8.8.8"}]}}]})
+
+    def test_configured_ttl(self):
+        for ttl in (0, 300, 2147483647):
+            with self.subTest(ttl=ttl), patch.dict(os.environ, RECORD_TTL=str(ttl)):
+                self.assertEqual(self.handler(self.event, None)["statusCode"], 200)
+                change = self.update.call_args.kwargs["ChangeBatch"]["Changes"][0]
+                self.assertEqual(change["ResourceRecordSet"]["TTL"], ttl)
 
     @patch.dict(os.environ, DDNS_USERNAME="Branch-01")
     def test_custom_username(self):

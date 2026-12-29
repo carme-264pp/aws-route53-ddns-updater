@@ -8,6 +8,10 @@
     "ParameterValue": "ddns-test.example.com"
   },
   {
+    "ParameterKey": "TTL",
+    "ParameterValue": "60"
+  },
+  {
     "ParameterKey": "Username",
     "ParameterValue": "REPLACE_WITH_USERNAME"
   },

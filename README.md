@@ -11,7 +11,7 @@ IX2207 ── IPv4 / HTTPS GET /update ──▶ API Gateway HTTP API
                                       Basic 認証・送信元確認
                                            │
                                       Route 53 UPSERT
-                                      指定した A 1件、TTL 60秒
+                                      指定した A 1件、TTL は既定で60秒
 ~~~
 
 ## 適用条件
@@ -42,8 +42,11 @@ if (-not (Test-Path .\parameters.json)) { Copy-Item .\parameters.example.json .\
 |---|---|
 | ZoneId | パブリックホストゾーン ID の Z から始まる部分 |
 | RecordName | 更新する完全修飾ドメイン名（小文字、末尾のドットなし） |
+| TTL | A レコードのキャッシュ有効期間（秒）。既定値は `"60"`。先頭に余分なゼロを付けず、[Route 53 の範囲](https://docs.aws.amazon.com/Route53/latest/APIReference/API_ResourceRecordSet.html)内の整数（0〜2147483647）を文字列で指定します。 |
 | Username | Basic 認証のユーザー名。半角英数字と `.` `_` `@` `-` で1〜64文字。大文字・小文字を区別します。 |
 | PasswordHash | 次のコマンドの2行目（小文字の16進数64桁） |
+
+TTL を5分にするには、`parameters.json` の `TTL` の値を `"300"` に変更し、同じスタックに再デプロイします。次の DDNS 通知で、IP アドレスが同じでも新しい TTL が反映されます。すぐに反映するには IX で `ddns update` を実行してください。既にキャッシュされた応答には変更前の TTL が適用されます。
 
 `Username` は必須です。`REPLACE_WITH_USERNAME` を使用するユーザー名に置き換えてください。
 
