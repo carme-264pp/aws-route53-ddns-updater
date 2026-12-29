@@ -1,0 +1,154 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: DDNS receiver for one public Route 53 A record
+Parameters:
+  ZoneId:
+    Type: String
+    AllowedPattern: 'Z[A-Z0-9]+'
+  RecordName:
+    Type: String
+    MaxLength: 253
+    AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+  Username:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9._@-]{1,64}'
+  PasswordHash:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '[0-9a-f]{64}'
+
+Resources:
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: UpdateOneRecord
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !Sub 'arn:${AWS::Partition}:route53:::hostedzone/${ZoneId}'
+                Condition:
+                  ForAllValues:StringEquals:
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: [!Ref RecordName]
+                    route53:ChangeResourceRecordSetsRecordTypes: [A]
+                    route53:ChangeResourceRecordSetsActions: [UPSERT]
+                  'Null':
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: 'false'
+                    route53:ChangeResourceRecordSetsRecordTypes: 'false'
+                    route53:ChangeResourceRecordSetsActions: 'false'
+
+  Receiver:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt ExecutionRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          ZONE: !Ref ZoneId
+          RECORD: !Ref RecordName
+          DDNS_USERNAME: !Ref Username
+          PASSWORD_HASH: !Ref PasswordHash
+      Code:
+        ZipFile: |
+          import base64
+          import binascii
+          import hashlib
+          import hmac
+          import ipaddress
+          import os
+
+          import boto3
+          from botocore.config import Config
+
+          dns = boto3.client("route53", config=Config(
+              connect_timeout=2, read_timeout=4, retries={"total_max_attempts": 1}))
+
+          def authorized(header):
+              scheme, _, value = header.partition(" ")
+              if scheme.lower() != "basic" or len(value) > 256:
+                  return False
+              try:
+                  raw = base64.b64decode(value, validate=True)
+              except (ValueError, binascii.Error):
+                  return False
+              user, _, password = raw.partition(b":")
+              if not password or not hmac.compare_digest(user, os.environ["DDNS_USERNAME"].encode("ascii")):
+                  return False
+              return hmac.compare_digest(
+                  hashlib.sha256(password).hexdigest(), os.environ["PASSWORD_HASH"])
+
+          def reply(status, body, **headers):
+              return {"statusCode": status, "body": body,
+                      "headers": {"Cache-Control": "no-store",
+                                  "Content-Type": "text/plain", **headers}}
+
+          def handler(event, context):
+              http = event["requestContext"]["http"]
+              if http["method"] != "GET" or event["rawPath"] != "/update":
+                  return reply(404, "not found")
+              if not authorized(event.get("headers", {}).get("authorization", "")):
+                  return reply(401, "badauth", **{"WWW-Authenticate": 'Basic realm="ddns"'})
+              if event.get("rawQueryString") or event.get("body"):
+                  return reply(400, "bad request")
+              try:
+                  ip = ipaddress.IPv4Address(http.get("sourceIp", ""))
+              except ValueError:
+                  return reply(400, "bad address")
+              if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                  return reply(400, "bad address")
+              record = {"Name": os.environ["RECORD"], "Type": "A", "TTL": 60,
+                        "ResourceRecords": [{"Value": str(ip)}]}
+              dns.change_resource_record_sets(
+                  HostedZoneId=os.environ["ZONE"],
+                  ChangeBatch={"Changes": [{"Action": "UPSERT", "ResourceRecordSet": record}]})
+              return reply(200, "good " + str(ip))
+
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Receiver.Arn
+      PayloadFormatVersion: '2.0'
+  Route:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: GET /update
+      Target: !Sub integrations/${Integration}
+  Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Receiver
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/$default/GET/update'
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: [Route, Permission]
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 3
+        ThrottlingRateLimit: 1
+
+Outputs:
+  UpdateUrl:
+    Value: !Sub '${Api.ApiEndpoint}/update'

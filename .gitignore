@@ -1,0 +1,14 @@
+.checks/
+.venv/
+venv/
+__pycache__/
+.aws/
+.env*
+*.local.*
+*.conf
+*.cfg
+*.log
+*.pem
+parameters*.json
+!parameters.example.json
+samconfig.toml

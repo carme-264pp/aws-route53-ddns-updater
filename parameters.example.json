@@ -1,0 +1,18 @@
+[
+  {
+    "ParameterKey": "ZoneId",
+    "ParameterValue": "Z0123456789EXAMPLE"
+  },
+  {
+    "ParameterKey": "RecordName",
+    "ParameterValue": "ddns-test.example.com"
+  },
+  {
+    "ParameterKey": "Username",
+    "ParameterValue": "REPLACE_WITH_USERNAME"
+  },
+  {
+    "ParameterKey": "PasswordHash",
+    "ParameterValue": "REPLACE_WITH_SHA256_HEX"
+  }
+]
