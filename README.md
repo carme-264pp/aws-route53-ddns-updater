@@ -1,6 +1,6 @@
 # AWS Route53 DDNS Updater
 
-AWS Route53 DDNS Updater は、ルーターからの DDNS（ダイナミック DNS）通知を受けて、Amazon Route 53 の A レコードを自動更新するツールです。HTTPS で通知を受信すると、送信元のグローバル IPv4 アドレスを既存のパブリックホストゾーン内の指定したレコードに登録します。
+AWS Route53 DDNS Updater は、ルーターからの DDNS（ダイナミック DNS）通知を受けて、Amazon Route 53 の A レコードを自動更新するツールです。HTTPS で通知を受信すると、送信元のグローバル IPv4 アドレスを既存のパブリックホストゾーン内の認証した拠点のレコードに登録します。 同じ通知 URL とホストゾーンを最大5拠点で共有し、各拠点が専用の A レコードを1件ずつ更新できます。
 
 このリポジトリには、AWS 側の通知受付と DNS 更新に必要なリソースを作成する CloudFormation テンプレートが含まれています。以下では、NEC IX2207を使い、PPPoE 再接続時に通知する設定例を紹介します。
 
@@ -11,7 +11,7 @@ IX2207 ── IPv4 / HTTPS GET /update ──▶ API Gateway HTTP API
                                       Basic 認証・送信元確認
                                            │
                                       Route 53 UPSERT
-                                      指定した A 1件、TTL は既定で60秒
+                                      認証した拠点の A 1件、TTL は拠点別（既定60秒）
 ~~~
 
 ## 適用条件
@@ -50,13 +50,28 @@ TTL を5分にするには、`parameters.json` の `TTL` の値を `"300"` に�
 
 `Username` は必須です。`REPLACE_WITH_USERNAME` を使用するユーザー名に置き換えてください。
 
+### 拠点ごとの設定
+
+既存の5項目があれば、初回の複数拠点対応への更新時も追加項目は不要です。サンプルをコピーした場合は、未使用の拠点を空欄のままにし、TTL は `"60"` のままにします。
+
+2〜5拠点目は各キーの末尾に拠点番号を付けます。`ZoneId` とスタック出力の `UpdateUrl` は共通です。例えば東京と大阪の2拠点では、次のように設定します。
+
+| 項目 | 東京（1拠点目） | 大阪（2拠点目） |
+|---|---|---|
+| レコード名 | `RecordName` = `host01.example.com` | `RecordName2` = `host02.example.com` |
+| ユーザー名 | `Username` = `host01` | `Username2` = `host02` |
+| パスワードハッシュ | `PasswordHash` に東京用のハッシュ | `PasswordHash2` に大阪用のハッシュ |
+| TTL（秒） | `TTL` = `"60"` | `TTL2` = `"300"` |
+
+レコード名、ユーザー名、パスワードハッシュは同じ番号で3つとも設定します。レコード名とユーザー名はそれぞれ拠点間で重複できません。番号は飛ばせます。各拠点のパスワードは個別に生成してください。
+
 次のコマンドでランダムな32桁の16進パスワードを生成します。1行目は IX 用なのでパスワードマネージャーに保存し、2行目の SHA-256 ハッシュだけを AWS に渡します。画面共有・端末記録は停止してください。手入力の短いパスワードは使わないでください。
 
 ~~~powershell
 .\venv\Scripts\python.exe -c "import hashlib,secrets; p=secrets.token_hex(16); print(p); print(hashlib.sha256(p.encode()).hexdigest())"
 ~~~
 
-編集後に対象を確認します。初回は最後の結果が空配列であることを確認してください。
+編集後に対象を確認します。新しく登録する名前については、既存レコードの検索結果が空配列であることを確認してください。
 
 ~~~powershell
 $params = @{}
@@ -71,7 +86,13 @@ $region = 'ap-northeast-1'
 $stack = 'route53-ddns'
 aws sts get-caller-identity
 aws route53 get-hosted-zone --id $zone --query HostedZone
-aws route53 list-resource-record-sets --hosted-zone-id $zone --query "ResourceRecordSets[?Name=='$name.']"
+foreach ($suffix in @('', '2', '3', '4', '5')) {
+    $record = $params["RecordName$suffix"]
+    if ($record) {
+        Write-Output $record
+        aws route53 list-resource-record-sets --hosted-zone-id $zone --query "ResourceRecordSets[?Name=='$record.']"
+    }
+}
 ~~~
 
 [AWS CLI の deploy](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html) に同じファイルを渡します。
@@ -88,7 +109,7 @@ curl.exe -i "$url"
 
 ## NEC UNIVERGE IX の設定例
 
-`account` には `parameters.json` の `Username` と同じ値を設定します。
+各拠点で同じ URL を使用し、`account` とパスワードにはその拠点の認証情報を設定します。例えば大阪では `Username2` の値と `PasswordHash2` に対応する平文パスワードを使います。curl や DNS 確認の例では、対象拠点に合わせて `$username` と `$name` を変更してください。
 
 実際の PPPoE 論理インターフェースを確認し、下の2か所を置き換えます。URL にはスタック出力をそのまま使い、パスワードには生成した1行目を使います。管理端末と IX 間も安全な接続を使ってください。
 
@@ -117,16 +138,23 @@ Resolve-DnsName -Name $name -Type A
 
 401 が続く場合はユーザー名、ハッシュ、IX の Authorization ヘッダー対応を確認します。400 は IP 不正、クエリ、本文付きリクエスト、429 は流量制限です。5xx は Lambda の Errors と CloudTrail の ChangeResourceRecordSets を確認します。TLS 接続に失敗した場合は時刻、信頼 CA、SNI、TLS バージョンを確認し、HTTP や URL へのパスワード埋め込みは避けてください。
 
+## 拠点の追加・変更・停止
+
+- **追加**するには、未使用の番号の4項目を `parameters.json` に設定し、同じスタックに再デプロイします。新拠点の IX から通知し、対象の IP と TTL、および他拠点のレコードが変わっていないことを確認します。
+- **パスワード交換**時は、対象拠点だけ新しいハッシュに変更して再デプロイし、IX のパスワードを更新して再通知します。
+- **2〜5拠点目を無効化**するには、対象の IX の通知を停止し、同じ番号のレコード名、ユーザー名、ハッシュの `ParameterValue` にすべて `""` を明示して再デプロイします。項目を省略すると以前の値が引き継がれる場合があります。TTL は次回用に `"60"` に戻せます。不要になった A レコードは手動で削除してください。1拠点目は必須です。
+- **同時通知**で Route 53 が `PriorRequestNotComplete` または `Throttling` を返した場合、Lambda の残り時間に応じて最大3回再試行します。429 や 5xx が続く場合は、時間を置いて対象の拠点から再通知し、DNS を確認してください。
+
 ## セキュリティと運用
 
 - IX には AWS アクセスキーを置きません。Lambda は認証情報をハッシュ化して定数時間比較します。URL に秘密を含めず、API アクセスログを設定せず、Lambda にログ書き込み権限を付与していません。障害調査に使える情報はメトリクスと AWS 側の操作記録に限られます。
-- [Route 53 の IAM 条件](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/specifying-conditions-route53.html)でゾーン、名前、A、UPSERT に制限します。IP や名前をリクエストで指定できません。認証情報を盗まれると攻撃者の送信元 IP に変更され得ます。漏えい時はスタックのハッシュと IX のパスワードを交換し、再通知して DNS を確認します。
+- [Route 53 の IAM 条件](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/specifying-conditions-route53.html)でゾーン、設定済みの全拠点の名前、A、UPSERT に制限します。拠点ごとの更新先は Lambda が認証情報から決定します。IP や名前をリクエストで指定できません。認証情報を盗まれると攻撃者の送信元 IP に変更され得ます。漏えい時はスタックのハッシュと IX のパスワードを交換し、再通知して DNS を確認します。
 - 通知のたびに同じ IP でも UPSERT します。最後に受理された値が残り、回線断でも自動削除されません。TTL はキャッシュの有効期間です。廃止時は IX の通知を停止し、スタック削除後に試験用・旧名を含む不要な A レコードを手動で削除します。
 - GitHub には README.md、template.yaml、parameters.example.json、test_receiver.py、.gitignore のみを選んで追加します。parameters.json、実機設定、端末出力、ハッシュ、実 URL、AWS 設定は公開しません。公開前に `git diff --cached` で確認してください。
 
 ## 費用の目安
 
-既存ゾーンを使い、常時稼働するサーバーや NAT Gateway は作りません。仮に5分ごとに30日間通知すると8,640回です。[HTTP API](https://aws.amazon.com/api-gateway/pricing/) を100万回1 USD、[Lambda](https://aws.amazon.com/lambda/pricing/) を100万回0.20 USD、128 MB・平均1秒・1 GB秒あたり0.0000166667 USD と仮定すると、合計は月約0.03 USD です。公式の料金例を使った概算で、無料枠、リージョン差、転送、税、外部からのアクセスを含みません。
+既存ゾーンを使い、常時稼働するサーバーや NAT Gateway は作りません。1拠点あたり仮に5分ごとに30日間通知すると8,640回です。[HTTP API](https://aws.amazon.com/api-gateway/pricing/) を100万回1 USD、[Lambda](https://aws.amazon.com/lambda/pricing/) を100万回0.20 USD、128 MB・平均1秒・1 GB秒あたり0.0000166667 USD と仮定すると、合計は月約0.03 USD です。公式の料金例を使った概算で、無料枠、リージョン差、転送、税、外部からのアクセスを含みません。
 
 [Route 53](https://aws.amazon.com/route53/pricing/) の標準公開ゾーンを新設する場合、最初の25ゾーンは1ゾーン月0.50 USD、標準 DNS クエリは最初の月10億件まで100万件あたり0.40 USD が別途かかります。ドメイン登録料も別です。公開 API は認証失敗でも課金対象になり得ます。毎秒1件、バースト3件の設定は費用の上限を保証しないため、AWS Budgets で少額の通知を推奨します。
 

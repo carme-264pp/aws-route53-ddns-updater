@@ -18,5 +18,69 @@
   {
     "ParameterKey": "PasswordHash",
     "ParameterValue": "REPLACE_WITH_SHA256_HEX"
+  },
+  {
+    "ParameterKey": "RecordName2",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "TTL2",
+    "ParameterValue": "60"
+  },
+  {
+    "ParameterKey": "Username2",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "PasswordHash2",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "RecordName3",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "TTL3",
+    "ParameterValue": "60"
+  },
+  {
+    "ParameterKey": "Username3",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "PasswordHash3",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "RecordName4",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "TTL4",
+    "ParameterValue": "60"
+  },
+  {
+    "ParameterKey": "Username4",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "PasswordHash4",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "RecordName5",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "TTL5",
+    "ParameterValue": "60"
+  },
+  {
+    "ParameterKey": "Username5",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "PasswordHash5",
+    "ParameterValue": ""
   }
 ]

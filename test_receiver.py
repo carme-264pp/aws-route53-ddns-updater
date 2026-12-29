@@ -8,6 +8,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 
+class ClientError(Exception):
+    def __init__(self, code):
+        self.response = {"Error": {"Code": code}}
+
+
 def basic_auth(username, password="test-only"):
     credentials = f"{username}:{password}".encode()
     return "Basic " + base64.b64encode(credentials).decode()
@@ -17,13 +22,14 @@ class ReceiverTests(unittest.TestCase):
     def setUp(self):
         template = Path(__file__).with_name("template.yaml").read_text(encoding="utf8")
         code = textwrap.dedent(template.split("ZipFile: |", 1)[1].split("\n  Api:", 1)[0])
-        env = patch.dict(os.environ, ZONE="ZTEST", RECORD="test.example.org", RECORD_TTL="60",
+        env = patch.dict(os.environ, clear=True, ZONE="ZTEST", RECORD="test.example.org", RECORD_TTL="60",
                          DDNS_USERNAME="router", PASSWORD_HASH=hashlib.sha256(b"test-only").hexdigest())
         env.start()
         self.addCleanup(env.stop)
         sdk = Mock()
         scope = {}
-        with patch.dict(sys.modules, {"boto3": sdk, "botocore.config": Mock()}):
+        with patch.dict(sys.modules, {"boto3": sdk, "botocore.config": Mock(),
+                                      "botocore.exceptions": Mock(ClientError=ClientError)}):
             exec(code, scope)
         self.handler = scope["handler"]
         self.update = sdk.client.return_value.change_resource_record_sets
@@ -40,6 +46,37 @@ class ReceiverTests(unittest.TestCase):
             {"Action": "UPSERT", "ResourceRecordSet": {
                 "Name": "test.example.org", "TTL": 60, "Type": "A",
                 "ResourceRecords": [{"Value": "8.8.8.8"}]}}]})
+
+    def test_site_isolation(self):
+        for i in range(2, 6):
+            os.environ.update({
+                f"RECORD{i}": f"branch{i}.example.org",
+                f"RECORD_TTL{i}": str(i * 60),
+                f"DDNS_USERNAME{i}": f"router{i}",
+                f"PASSWORD_HASH{i}": hashlib.sha256(f"secret{i}".encode()).hexdigest(),
+            })
+        for i in range(1, 6):
+            with self.subTest(site=i):
+                user = "router" if i == 1 else f"router{i}"
+                ip = f"8.8.8.{i}"
+                self.event["requestContext"]["http"]["sourceIp"] = ip
+                self.update.reset_mock()
+                for j in range(1, 6):
+                    password = "test-only" if j == 1 else f"secret{j}"
+                    self.event["headers"]["authorization"] = basic_auth(user, password)
+                    response = self.handler(self.event, None)
+                    self.assertEqual(response["statusCode"], 200 if i == j else 401)
+                self.update.assert_called_once_with(HostedZoneId="ZTEST", ChangeBatch={"Changes": [
+                    {"Action": "UPSERT", "ResourceRecordSet": {
+                        "Name": "test.example.org" if i == 1 else f"branch{i}.example.org",
+                        "TTL": i * 60, "Type": "A", "ResourceRecords": [{"Value": ip}]}}]})
+
+    @patch.dict(os.environ, RECORD2="", DDNS_USERNAME2="", PASSWORD_HASH2="", RECORD_TTL2="60")
+    def test_disabled_site(self):
+        for user in ("", "router2"):
+            self.event["headers"]["authorization"] = basic_auth(user)
+            self.assertEqual(self.handler(self.event, None)["statusCode"], 401)
+        self.update.assert_not_called()
 
     def test_configured_ttl(self):
         for ttl in (0, 300, 2147483647):
@@ -75,9 +112,34 @@ class ReceiverTests(unittest.TestCase):
         self.update.assert_not_called()
 
     def test_unexpected_inputs(self):
-        for extra in [{"rawQueryString": "ip=1.1.1.1"}, {"body": "data"}, {"rawPath": "/"}]:
+        for extra in [{"rawQueryString": "ip=1.1.1.1"}, {"rawQueryString": "name=other.example.org"},
+                      {"body": "data"}, {"rawPath": "/"}]:
             self.assertGreaterEqual(self.handler(self.event | extra, None)["statusCode"], 400)
         self.update.assert_not_called()
+
+    @patch("time.sleep")
+    def test_transient_errors(self, sleep):
+        context = Mock()
+        context.get_remaining_time_in_millis.return_value = 9000
+        self.update.side_effect = [ClientError("PriorRequestNotComplete"), ClientError("Throttling"), {}]
+        self.assertEqual(self.handler(self.event, context)["statusCode"], 200)
+        self.assertEqual(self.update.call_args_list, [self.update.call_args] * 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch("time.sleep")
+    def test_retry_limits(self, sleep):
+        for code, remaining, attempts in [("AccessDenied", 9000, 1), ("Throttling", 6000, 1),
+                                          ("PriorRequestNotComplete", 9000, 4)]:
+            with self.subTest(code=code):
+                self.update.reset_mock()
+                sleep.reset_mock()
+                context = Mock()
+                context.get_remaining_time_in_millis.return_value = remaining
+                self.update.side_effect = ClientError(code)
+                with self.assertRaises(ClientError):
+                    self.handler(self.event, context)
+                self.assertEqual(self.update.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
 
     def test_aws_error_propagates(self):
         self.update.side_effect = RuntimeError()
