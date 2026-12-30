@@ -203,6 +203,12 @@ Conditions:
   HasSite5: !Not [!Equals [!Ref RecordName5, '']]
 
 Resources:
+  ReceiverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ddns/${AWS::StackName}/receiver'
+      RetentionInDays: 30
+
   ExecutionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -213,6 +219,13 @@ Resources:
             Principal: {Service: lambda.amazonaws.com}
             Action: sts:AssumeRole
       Policies:
+        - PolicyName: WriteReceiverLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ReceiverLogGroup.Arn
         - PolicyName: UpdateSiteRecords
           PolicyDocument:
             Version: '2012-10-17'
@@ -241,6 +254,9 @@ Resources:
       Runtime: python3.13
       Handler: index.handler
       Role: !GetAtt ExecutionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref ReceiverLogGroup
+        LogFormat: Text
       Timeout: 10
       MemorySize: 128
       Environment:
@@ -273,6 +289,7 @@ Resources:
           import hashlib
           import hmac
           import ipaddress
+          import json
           import os
           import random
           import time
@@ -308,12 +325,11 @@ Resources:
                       return name, int(os.environ["RECORD_TTL" + suffix])
               return None
 
-          def upsert(record, context):
+          def upsert(record, context, log):
               batch = {"Changes": [{"Action": "UPSERT", "ResourceRecordSet": record}]}
               for attempt in range(4):
                   try:
-                      dns.change_resource_record_sets(HostedZoneId=os.environ["ZONE"], ChangeBatch=batch)
-                      return
+                      return dns.change_resource_record_sets(HostedZoneId=os.environ["ZONE"], ChangeBatch=batch)
                   except ClientError as error:
                       code = error.response["Error"]["Code"]
                       if attempt == 3 or code not in ("PriorRequestNotComplete", "Throttling"):
@@ -322,6 +338,7 @@ Resources:
                       budget = delay + CONNECT_TIMEOUT + READ_TIMEOUT + 0.2
                       if context.get_remaining_time_in_millis() <= budget * 1000:
                           raise
+                      log("update_retry", record=record["Name"], retry=attempt + 1, error_code=code)
                       time.sleep(delay)
 
           def reply(status, body, **headers):
@@ -331,23 +348,42 @@ Resources:
 
           def handler(event, context):
               http = event["requestContext"]["http"]
+              source = http.get("sourceIp", "")
+
+              def log(event_name, **fields):
+                  print(json.dumps({"event": event_name, "request_id": context.aws_request_id,
+                                    "ip": source, **fields}))
+
               if http["method"] != "GET" or event["rawPath"] != "/update":
+                  log("invalid_request", reason="unknown_route")
                   return reply(404, "not found")
               site = authenticate(event.get("headers", {}).get("authorization", ""))
               if site is None:
+                  log("auth_failed")
                   return reply(401, "badauth", **{"WWW-Authenticate": 'Basic realm="ddns"'})
               if event.get("rawQueryString") or event.get("body"):
+                  log("invalid_request", reason="query_or_body")
                   return reply(400, "bad request")
               try:
-                  ip = ipaddress.IPv4Address(http.get("sourceIp", ""))
+                  ip = ipaddress.IPv4Address(source)
               except ValueError:
+                  log("invalid_request", reason="invalid_ipv4")
                   return reply(400, "bad address")
               if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                  log("invalid_request", reason="non_public_ipv4")
                   return reply(400, "bad address")
               name, ttl = site
               record = {"Name": name, "Type": "A", "TTL": ttl,
                         "ResourceRecords": [{"Value": str(ip)}]}
-              upsert(record, context)
+              try:
+                  result = upsert(record, context, log)
+              except ClientError as error:
+                  log("update_failed", record=name, error_code=error.response["Error"]["Code"])
+                  raise
+              except Exception as error:
+                  log("update_failed", record=name, error_type=type(error).__name__)
+                  raise
+              log("update_success", record=name, ttl=ttl, change_id=result.get("ChangeInfo", {}).get("Id"))
               return reply(200, "good " + str(ip))
 
   Api:
@@ -387,5 +423,7 @@ Resources:
         ThrottlingRateLimit: 1
 
 Outputs:
+  LogGroupName:
+    Value: !Ref ReceiverLogGroup
   UpdateUrl:
     Value: !Sub '${Api.ApiEndpoint}/update'

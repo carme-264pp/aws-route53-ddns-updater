@@ -107,6 +107,33 @@ curl.exe -i "$url"
 
 未認証なら 401 と Basic 認証のチャレンジが返ります。必要なら同じ PPPoE 回線から `curl.exe -4 -i --user "$username" "$url"` でパスワードを対話入力して確認します。**成功すると実際に送信元の A レコードが作成・更新されます。** 200 は Route 53 が変更を受け付けたことを示します。
 
+## DDNS 更新ログの確認
+
+デプロイすると、Lambda 実行ログが CloudWatch Logs に保存されます。保存期間は **30日間**です。スタックを削除するとロググループも削除されます。
+
+CloudWatch コンソールでデプロイ先のリージョンを選び、「ロググループ」から `/ddns/<スタック名>/receiver` を開きます。PowerShell では上の `$stack` と `$region` を使い、直近1時間のログと新しいログを表示できます。終了は Ctrl+C です。
+
+~~~powershell
+$logGroup = aws cloudformation describe-stacks --region $region --stack-name $stack --query "Stacks[0].Outputs[?OutputKey=='LogGroupName'].OutputValue" --output text
+aws logs tail $logGroup --region $region --since 1h --follow
+~~~
+
+CloudWatch Logs Insights で同じロググループと検索期間を選びます。拠点別の更新履歴は、次のレコード名を対象の名前に置き換えて検索します。
+
+~~~text
+fields @timestamp, record, ip, ttl, change_id, request_id
+| filter event = "update_success" and record = "host01.example.com"
+| sort @timestamp desc
+~~~
+
+認証失敗、不正なリクエスト、Route 53 更新の再試行と失敗は次のクエリで確認できます。`request_id` が同じ行は同じ Lambda 実行に属します。API Gateway の流量制限（429）など、Lambda に届かなかったリクエストは記録されません。
+
+~~~text
+fields @timestamp, event, ip, record, reason, retry, error_code, error_type, request_id
+| filter event in ["auth_failed", "invalid_request", "update_retry", "update_failed"]
+| sort @timestamp desc
+~~~
+
 ## NEC UNIVERGE IX の設定例
 
 各拠点で同じ URL を使用し、`account` とパスワードにはその拠点の認証情報を設定します。例えば大阪では `Username2` の値と `PasswordHash2` に対応する平文パスワードを使います。curl や DNS 確認の例では、対象拠点に合わせて `$username` と `$name` を変更してください。
@@ -147,7 +174,8 @@ Resolve-DnsName -Name $name -Type A
 
 ## セキュリティと運用
 
-- IX には AWS アクセスキーを置きません。Lambda は認証情報をハッシュ化して定数時間比較します。URL に秘密を含めず、API アクセスログを設定せず、Lambda にログ書き込み権限を付与していません。障害調査に使える情報はメトリクスと AWS 側の操作記録に限られます。
+- IX には AWS アクセスキーを置きません。Lambda は認証情報をハッシュ化して定数時間比較します。URL に秘密を含めないでください。
+- Lambda の DDNS ログには送信元 IP と更新対象のレコード名が含まれるため、閲覧権限を運用担当者に限定してください。ユーザー名、パスワード、ハッシュ、Authorization ヘッダー、クエリ文字列、本文は記録しません。Lambda のログ書き込み権限は専用ロググループ内に限定し、API Gateway のアクセスログは無効のままです。
 - [Route 53 の IAM 条件](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/specifying-conditions-route53.html)でゾーン、設定済みの全拠点の名前、A、UPSERT に制限します。拠点ごとの更新先は Lambda が認証情報から決定します。IP や名前をリクエストで指定できません。認証情報を盗まれると攻撃者の送信元 IP に変更され得ます。漏えい時はスタックのハッシュと IX のパスワードを交換し、再通知して DNS を確認します。
 - 通知のたびに同じ IP でも UPSERT します。最後に受理された値が残り、回線断でも自動削除されません。TTL はキャッシュの有効期間です。廃止時は IX の通知を停止し、スタック削除後に試験用・旧名を含む不要な A レコードを手動で削除します。
 - GitHub には README.md、template.yaml、parameters.example.json、test_receiver.py、.gitignore のみを選んで追加します。parameters.json、実機設定、端末出力、ハッシュ、実 URL、AWS 設定は公開しません。公開前に `git diff --cached` で確認してください。
@@ -157,6 +185,8 @@ Resolve-DnsName -Name $name -Type A
 既存ゾーンを使い、常時稼働するサーバーや NAT Gateway は作りません。1拠点あたり仮に5分ごとに30日間通知すると8,640回です。[HTTP API](https://aws.amazon.com/api-gateway/pricing/) を100万回1 USD、[Lambda](https://aws.amazon.com/lambda/pricing/) を100万回0.20 USD、128 MB・平均1秒・1 GB秒あたり0.0000166667 USD と仮定すると、合計は月約0.03 USD です。公式の料金例を使った概算で、無料枠、リージョン差、転送、税、外部からのアクセスを含みません。
 
 [Route 53](https://aws.amazon.com/route53/pricing/) の標準公開ゾーンを新設する場合、最初の25ゾーンは1ゾーン月0.50 USD、標準 DNS クエリは最初の月10億件まで100万件あたり0.40 USD が別途かかります。ドメイン登録料も別です。公開 API は認証失敗でも課金対象になり得ます。毎秒1件、バースト3件の設定は費用の上限を保証しないため、AWS Budgets で少額の通知を推奨します。
+
+[CloudWatch Logs](https://aws.amazon.com/cloudwatch/pricing/) のログ取り込み、保存、Logs Insights の検索料金は上記の概算に含みません。認証失敗もログ量に加わります。
 
 ## ローカル検証
 
